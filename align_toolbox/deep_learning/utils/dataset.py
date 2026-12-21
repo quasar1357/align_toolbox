@@ -24,7 +24,7 @@ from align_toolbox.deep_learning.utils.util import (
     get_closest_lower_multiple,
     get_closest_upper_multiple,
 )
-from align_toolbox.foundation import image_handling
+from align_toolbox.foundation import image_handling, image_io
 
 
 class TiledSegmentationDataset(Dataset):
@@ -265,7 +265,7 @@ class SegmentationPredictionDataset(Dataset):
         img_path = self.images[i]
 
         try:
-            img = image_handling.read_tiff_file(img_path, self.channels)
+            img = image_io.read_image(img_path, self.channels)
 
             if self.transform is not None:
                 transformed = self.transform({"image": img})
@@ -333,7 +333,7 @@ class StackPredictionDataset(Dataset):
 
     Parameters:
         stack (str or np.ndarray): z-stack as an array of shape ``(N, H, W)`` or
-            ``(N, C, H, W)``, or a path to a TIFF file.
+            ``(N, C, H, W)``, or a TIFF path or zarr reference.
         channels (int, list[int], or None): Channel indices to load when ``stack``
             is a file path.
         transform (callable, optional): MONAI Compose transform applied per plane.
@@ -357,7 +357,7 @@ class StackPredictionDataset(Dataset):
         if not isinstance(channels, list) and channels is not None:
             channels = [channels]
         if isinstance(stack, str):
-            stack = image_handling.read_tiff_file(stack, channels_to_keep=channels)
+            stack = image_io.read_image(stack, channels_to_keep=channels)
 
         self.channels = channels
         self.transform = transform

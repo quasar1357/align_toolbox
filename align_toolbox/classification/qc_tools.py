@@ -5,10 +5,8 @@ from skimage.filters import scharr
 from skimage.measure import regionprops_table
 from skimage.measure._regionprops import RegionProperties
 
-from align_toolbox.foundation.image_handling import (
-    pad_images_to_same_dim,
-    read_tiff_file,
-)
+from align_toolbox.foundation.image_handling import pad_images_to_same_dim
+from align_toolbox.foundation.image_io import read_image
 from align_toolbox.foundation.image_quality import normalized_variance_measure
 
 # Hu moments are scale-invariant, and scikit-image refuses to compute them with a
@@ -77,10 +75,10 @@ def compute_qc_features(
     features from microscopes with different pixel sizes are comparable.
 
     Parameters:
-        mask (str or np.ndarray): Binary mask (path to TIFF or array). Pixels > 0
-            are treated as foreground.
-        image (str, np.ndarray, or None): Intensity image (path to TIFF, array, or
-            ``None`` for mask-only features).
+        mask (str or np.ndarray): Binary mask (TIFF path, zarr reference or array).
+            Pixels > 0 are treated as foreground.
+        image (str, np.ndarray, or None): Intensity image (TIFF path, zarr reference,
+            array, or ``None`` for mask-only features).
         pixelsize (float, optional): The size of a pixel in µm, used to scale size
             properties. If ``None``, size properties are left in pixels, as expected
             by QC models trained before pixel sizes were taken into account.
@@ -97,14 +95,14 @@ def compute_qc_features(
     """
     try:
         if isinstance(image, str):
-            image = read_tiff_file(image, channels_to_keep=channels)
+            image = read_image(image, channels_to_keep=channels)
             # skimage expects the channel dimension last, in our case it's first if the image is not a stack
             if image.ndim > 3:
                 raise ValueError(
                     "Input image has more than 3 dimensions, which is currently not supported."
                 )
         if isinstance(mask, str):
-            mask = read_tiff_file(mask)
+            mask = read_image(mask)
 
         mask = (mask > 0).astype(np.uint8)
         if np.max(mask) == 0:
