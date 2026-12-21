@@ -179,6 +179,31 @@ def exists(ref):
     return os.path.exists(os.path.join(chunk_dir, str(t // _t_per_chunk_file(arr))))
 
 
+def signature(ref):
+    """(mtime, size) of the files holding an image, to detect when it changed:
+    the TIFF file, or the chunk/shard files of the zarr time point."""
+    ref = _unwrap(ref)
+    if not is_zarr_ref(ref):
+        stat = os.stat(ref)
+        return (stat.st_mtime_ns, stat.st_size)
+    store, t = parse_ref(ref)
+    _, arr, _ = _open_image_array(store)
+    chunk_dir = _chunk_dir(store, arr)
+    if chunk_dir is None:
+        raise ValueError(f"{store}: unknown chunk key encoding")
+    path = os.path.join(chunk_dir, str(t // _t_per_chunk_file(arr)))
+    if os.path.isfile(path):
+        files = [path]
+    else:
+        files = sorted(
+            os.path.join(root, name)
+            for root, _, names in os.walk(path)
+            for name in names
+        )
+    stats = [(os.path.relpath(f, path), os.stat(f)) for f in files]
+    return tuple((name, s.st_mtime_ns, s.st_size) for name, s in stats)
+
+
 # ---- Reading ----
 
 

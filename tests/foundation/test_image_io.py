@@ -119,3 +119,19 @@ def test_image_io_padded_store_restores_frame_shape(tmp_path):
     assert image_io.read_image(outputs[1], channels_to_keep=[1]).shape == (30, 150)
 
 
+
+
+def test_image_io_signature_changes_when_time_point_is_rewritten(tmp_path):
+    _write_point_store(tmp_path / "raw" / "exp_Point0.zarr", _worm_frames(2))
+    inputs = image_io.get_dir_filemap(str(tmp_path / "raw"))["ImagePath"].to_list()
+    outputs = [image_io.output_ref(ref, str(tmp_path / "seg")) for ref in inputs]
+    image_io.create_output_stores(inputs, outputs, (128, 128), np.uint8, "yx")
+    image_io.write_image(outputs[0], np.zeros((128, 128), dtype=np.uint8))
+    image_io.write_image(outputs[1], np.zeros((128, 128), dtype=np.uint8))
+    before = [image_io.signature(ref) for ref in outputs]
+
+    # content that compresses to another size: robust to coarse file timestamps
+    noise = (np.arange(128 * 128) * 7919 % 251).astype(np.uint8).reshape(128, 128)
+    image_io.write_image(outputs[1], noise)
+    assert image_io.signature(outputs[0]) == before[0]
+    assert image_io.signature(outputs[1]) != before[1]
