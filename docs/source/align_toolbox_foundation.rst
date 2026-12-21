@@ -34,6 +34,14 @@ image_handling
    :undoc-members:
    :show-inheritance:
 
+image_io
+--------
+
+.. automodule:: align_toolbox.foundation.image_io
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 image_quality
 -------------
 
