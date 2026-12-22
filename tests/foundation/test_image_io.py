@@ -1,4 +1,7 @@
+import os
+
 import numpy as np
+import pytest
 import zarr
 
 from align_toolbox.foundation import image_io
@@ -135,3 +138,90 @@ def test_image_io_signature_changes_when_time_point_is_rewritten(tmp_path):
     image_io.write_image(outputs[1], noise)
     assert image_io.signature(outputs[0]) == before[0]
     assert image_io.signature(outputs[1]) != before[1]
+
+
+def _sharded_outputs(tmp_path, n_t, shard_size, padded=False, frame_shape=(128, 128)):
+    # Raw store with n_t time points and its pre-created sharded output store.
+    _write_point_store(tmp_path / "raw" / "exp_Point0.zarr", _worm_frames(n_t))
+    inputs = image_io.get_dir_filemap(str(tmp_path / "raw"))["ImagePath"].to_list()
+    outputs = [image_io.output_ref(ref, str(tmp_path / "out")) for ref in inputs]
+    image_io.create_output_stores(
+        inputs, outputs, frame_shape, np.uint16, "yx", padded=padded,
+        shard_size=shard_size,
+    )
+    return outputs
+
+
+def _files(store):
+    return sorted(
+        os.path.relpath(os.path.join(root, name), store)
+        for root, _, names in os.walk(store)
+        for name in names
+    )
+
+
+def test_image_io_group_by_shard(tmp_path):
+    outputs = _sharded_outputs(tmp_path, 5, 2)
+    assert image_io.shard_size(image_io.parse_ref(outputs[0])[0]) == 2
+    assert image_io.group_by_shard(outputs) == [[0, 1], [2, 3], [4]]
+    # TIFF paths are one group each
+    assert image_io.group_by_shard(["a.tiff", "b.tiff"]) == [[0], [1]]
+
+
+def test_image_io_write_shard_writes_one_file_per_shard(tmp_path):
+    outputs = _sharded_outputs(tmp_path, 5, 2)
+    frames = [np.full((128, 128), t + 1, dtype=np.uint16) for t in range(5)]
+    for group in image_io.group_by_shard(outputs):
+        image_io.write_shard([outputs[i] for i in group], [frames[i] for i in group])
+
+    store = image_io.parse_ref(outputs[0])[0]
+    # one file per shard (3), plus the two metadata files
+    assert _files(store) == sorted(
+        [os.path.join("s0", "c", str(i), "0", "0") for i in range(3)]
+        + [os.path.join("s0", "zarr.json"), "zarr.json"]
+    )
+    for ref, frame in zip(outputs, frames):
+        assert image_io.exists(ref)
+        assert np.array_equal(image_io.read_image(ref), frame)
+
+
+def test_image_io_write_shard_padded_and_missing_time_points(tmp_path):
+    outputs = _sharded_outputs(tmp_path, 3, 3, padded=True, frame_shape=(40, 200))
+    small, empty = np.ones((30, 150), dtype=np.uint16), np.zeros((5, 5), np.uint16)
+    # t=1 missing (e.g. no raw image): written as an empty full-canvas frame
+    image_io.write_shard([outputs[0], outputs[2]], [small, empty])
+
+    assert np.array_equal(image_io.read_image(outputs[0]), small)
+    assert image_io.read_image(outputs[1]).shape == (40, 200)
+    assert not image_io.read_image(outputs[1]).any()
+    assert image_io.read_image(outputs[2]).shape == (5, 5)
+
+
+def test_image_io_write_shard_rejects_refs_of_several_shards(tmp_path):
+    outputs = _sharded_outputs(tmp_path, 4, 2)
+    image = np.zeros((128, 128), dtype=np.uint16)
+    with pytest.raises(ValueError):
+        image_io.write_shard([outputs[1], outputs[2]], [image, image])
+
+
+def test_image_io_existing_store_with_other_shard_size_is_rejected(tmp_path):
+    _sharded_outputs(tmp_path, 4, 2)
+    with pytest.raises(ValueError):
+        image_io.create_output_stores(
+            image_io.get_dir_filemap(str(tmp_path / "raw"))["ImagePath"].to_list(),
+            [image_io.make_ref(tmp_path / "out" / "exp_Point0.zarr", t) for t in range(4)],
+            (128, 128), np.uint16, "yx", shard_size=4,
+        )
+
+
+def test_image_io_write_shard_keeps_time_points_missing_on_rewrite(tmp_path):
+    outputs = _sharded_outputs(tmp_path, 3, 3, padded=True, frame_shape=(40, 200))
+    old = [np.full((30, 100 + t), t + 1, dtype=np.uint16) for t in range(3)]
+    image_io.write_shard(outputs, old)
+
+    # rerun that skips t=1 (e.g. an Ignore frame): t=1 keeps its old frame
+    new = np.full((20, 50), 9, dtype=np.uint16)
+    image_io.write_shard([outputs[0], outputs[2]], [new, new])
+    assert np.array_equal(image_io.read_image(outputs[0]), new)
+    assert np.array_equal(image_io.read_image(outputs[1]), old[1])
+    assert np.array_equal(image_io.read_image(outputs[2]), new)

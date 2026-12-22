@@ -132,6 +132,12 @@ def _t_per_chunk_file(arr):
     return (arr.shards or arr.chunks)[0]
 
 
+def shard_size(store):
+    """Time points per shard of a store, or None if it is not sharded."""
+    arr = _open_image_array(store)[1]
+    return arr.shards[0] if arr.shards else None
+
+
 def _chunk_dir(store, arr):
     # Directory of the chunk files of arr, or None for an encoding we do not
     # know how to inspect (then everything is assumed written).
@@ -386,15 +392,19 @@ def _input_scales(input_ref):
     return {}, {}
 
 
-def _create_store(store, n_t, frame_shape, dtype, axes, padded, input_ref):
+def _create_store(
+    store, n_t, frame_shape, dtype, axes, padded, input_ref, shard_size=None
+):
     scales, units = _input_scales(input_ref)
     store_axes = ["t", *axes]
     shape = (n_t, *frame_shape)
     root = zarr.open_group(store, mode="w")
+    # One chunk per time point; with shard_size, shard_size chunks per file.
     root.create_array(
         "s0",
         shape=shape,
         chunks=(1, *frame_shape),
+        shards=(shard_size, *frame_shape) if shard_size else None,
         dtype=dtype,
         fill_value=0,
         dimension_names=store_axes,
@@ -404,6 +414,7 @@ def _create_store(store, n_t, frame_shape, dtype, axes, padded, input_ref):
             FRAME_SHAPE_ARRAY,
             shape=(n_t, 2),
             chunks=(1, 2),
+            shards=(shard_size, 2) if shard_size else None,
             dtype="int32",
             fill_value=0,
         )
@@ -449,14 +460,15 @@ def _grow_store(store, n_t):
 
 
 def create_output_stores(
-    input_refs, output_refs, frame_shape, dtype, axes, padded=False
+    input_refs, output_refs, frame_shape, dtype, axes, padded=False, shard_size=None
 ):
     """Create the zarr stores the output_refs point to, before any parallel
     write. frame_shape/axes describe one time point in TIFF layout (axes e.g.
     "yx", "cyx", "zyx", "zcyx"); for a padded store frame_shape ends with the
-    YX canvas. Each store gets as many time points as its input store. Existing
-    stores are kept (and grown if the input gained time points), so that a
-    partial run resumes. Does nothing for TIFF outputs."""
+    YX canvas. Each store gets as many time points as its input store; with
+    shard_size, its time points are sharded by that many (see `write_shard`).
+    Existing stores are kept (and grown if the input gained time points), so
+    that a partial run resumes. Does nothing for TIFF outputs."""
     axes = list(axes)
     if len(axes) != len(frame_shape):
         raise ValueError(f"axes {axes} do not match frame shape {frame_shape}")
@@ -479,20 +491,46 @@ def create_output_stores(
     for store, (n_t, input_ref) in stores.items():
         if os.path.isdir(store):
             _, arr, existing_axes = _open_image_array(store)
+            existing_shard_size = arr.shards[0] if arr.shards else None
             if (
                 tuple(arr.shape[1:]) != ome_shape
                 or existing_axes[1:] != ome_axes
                 or arr.dtype != np.dtype(dtype)
+                or existing_shard_size != shard_size
             ):
                 raise ValueError(
                     f"Existing store {store} has frame shape {arr.shape[1:]} "
-                    f"({existing_axes}, {arr.dtype}) but {ome_shape} ({ome_axes}, "
-                    f"{np.dtype(dtype)}) is needed. Delete it to recreate it."
+                    f"({existing_axes}, {arr.dtype}, shard size "
+                    f"{existing_shard_size}) but {ome_shape} ({ome_axes}, "
+                    f"{np.dtype(dtype)}, shard size {shard_size}) is needed. "
+                    "Delete it to recreate it."
                 )
             _grow_store(store, n_t)
         else:
             os.makedirs(os.path.dirname(store), exist_ok=True)
-            _create_store(store, n_t, ome_shape, dtype, ome_axes, padded, input_ref)
+            _create_store(
+                store, n_t, ome_shape, dtype, ome_axes, padded, input_ref, shard_size
+            )
+
+
+def group_by_shard(refs):
+    """Split refs into the groups that one job writes together: indices of the
+    zarr refs per (store, shard), in order of first appearance; every TIFF path
+    (and every ref of an unsharded store) is a group of its own. The stores
+    must exist (`create_output_stores`)."""
+    groups, sizes = {}, {}
+    for i, ref in enumerate(refs):
+        ref = _unwrap(ref)
+        if not is_zarr_ref(ref):
+            groups[("tiff", i)] = [i]
+            continue
+        store, t = parse_ref(ref)
+        if store not in sizes:
+            sizes[store] = shard_size(store)
+        size = sizes[store]
+        key = (store, t // size) if size else (store, t, "unsharded")
+        groups.setdefault(key, []).append(i)
+    return list(groups.values())
 
 
 def _conform(image, frame_shape):
@@ -523,11 +561,63 @@ def write_image(ref, image, **tiff_kwargs):
         _write_zarr_frame(ref, np.asarray(image))
 
 
+def write_shard(refs, images):
+    """Write the images (TIFF layout) of refs that all lie in one shard of
+    one zarr store, in a single write of the whole shard. Time points of the
+    shard missing from refs (e.g. skipped by rerun mode) keep their frames if
+    the shard was written before, else they are written as empty images. Use
+    `group_by_shard` to split a list of refs into such groups."""
+    # as in write_image: empty chunks are written too (set before opening)
+    with zarr.config.set({"array.write_empty_chunks": True}):
+        _write_zarr_shard(refs, images)
+
+
+def _write_zarr_shard(refs, images):
+    refs = [_unwrap(ref) for ref in refs]
+    parsed = [parse_ref(ref) for ref in refs]
+    store = parsed[0][0]
+    root, arr, axes = _open_image_array(store, mode="r+")
+    size = arr.shards[0] if arr.shards else 1
+    start = parsed[0][1] // size * size
+    stop = min(start + size, arr.shape[0])
+    if any(s != store or not start <= t < stop for s, t in parsed):
+        raise ValueError(f"refs do not all lie in shard {start}-{stop} of {store}")
+
+    shapes = _frame_shapes(root)
+    if exists(make_ref(store, start)):
+        # rewriting a shard: start from its current frames, so that time points
+        # missing from refs keep them
+        block = np.asarray(arr[start:stop])
+        shape_block = np.asarray(shapes[start:stop]) if shapes is not None else None
+    else:
+        block = np.zeros((stop - start, *arr.shape[1:]), dtype=arr.dtype)
+        # time points missing from refs: empty full-canvas frames, never 0x0
+        canvas = np.array(arr.shape[-2:], dtype="int32")
+        shape_block = np.tile(canvas, (stop - start, 1))
+    for ref, (_, t), image in zip(refs, parsed, images):
+        frame, yx = _to_frame(ref, np.asarray(image), arr, axes, shapes is not None)
+        block[t - start] = frame
+        if shapes is not None:
+            shape_block[t - start] = yx
+
+    arr[start:stop] = block
+    if shapes is not None:
+        shapes[start:stop] = shape_block
+
+
 def _write_zarr_frame(ref, image):
     store, t = parse_ref(ref)
     root, arr, axes = _open_image_array(store, mode="r+")
+    shapes = _frame_shapes(root)
+    frame, yx = _to_frame(ref, image, arr, axes, shapes is not None)
+    arr[t] = frame
+    if shapes is not None:
+        shapes[t] = yx
 
-    # TIFF layout of the stored frame, to bring image to the store's axis order.
+
+def _to_frame(ref, image, arr, axes, padded):
+    # Bring an image in TIFF layout to the store's frame (axis order, canvas,
+    # dtype); returns the frame and the real YX size of the image in it.
     frame_axes = axes[1:]
     tiff_axes = [axis for axis in _TIFF_ORDER if axis in frame_axes]
     sizes = dict(zip(frame_axes, arr.shape[1:]))
@@ -536,10 +626,9 @@ def _write_zarr_frame(ref, image):
 
     height, width = image.shape[-2:]
     canvas_height, canvas_width = arr.shape[-2:]
-    shapes = _frame_shapes(root)
     if (height, width) != (canvas_height, canvas_width):
         overflow = height > canvas_height or width > canvas_width
-        if shapes is not None and overflow and image.any():
+        if padded and overflow and image.any():
             logging.warning(
                 f"{ref}: image of YX size {(height, width)} cropped to the canvas "
                 f"{(canvas_height, canvas_width)}, increase straightening_canvas_shape."
@@ -549,6 +638,4 @@ def _write_zarr_frame(ref, image):
         frame[..., :height, :width] = image[..., :height, :width]
         image = frame
 
-    arr[t] = image.astype(arr.dtype, copy=False)
-    if shapes is not None:
-        shapes[t] = (height, width)
+    return image.astype(arr.dtype, copy=False), (height, width)
