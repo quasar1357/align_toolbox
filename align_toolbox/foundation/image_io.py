@@ -10,14 +10,16 @@ Images are returned in the layout `read_tiff_file` gives for the equivalent
 TIFF -- (Z, C, Y, X) with singleton Z/C dropped -- so the workers do not depend
 on the storage format.
 
-Zarr stores written by the pipeline are unsharded with one chunk per time
-point, so parallel workers writing different time points of the same store
-never touch the same file. Stores are created (and their metadata written) once
-by the parent worker process before the parallel writes, see
-`create_output_stores`. A store can be "padded" for images whose YX size varies
-between time points (straightened worms): each frame is written in the top-left
-corner of a fixed canvas and its real YX shape is stored in the `frame_shape`
-array of the store, which `read_image` uses to crop it back.
+Output stores are created once before any write (`create_output_stores`),
+optionally sharded along t, and then written by a single process per store
+(`write_shard`, `write_image`). Their root attributes hold a record of the
+written time points and their real YX size (`align` -> `frames`): a time point
+counts as written only once recorded, so a missing or failed image stays
+missing. A store can be "padded" for images whose YX size varies between time
+points (straightened worms): each frame is written in the top-left corner of a
+fixed canvas, and `read_image` crops it back to its recorded size. Stores
+without the record (e.g. raw input) count a time point as written when its
+chunk/shard file exists.
 """
 
 import logging
@@ -33,7 +35,8 @@ from tifffile import imwrite
 
 ZARR_SUFFIX = ".zarr"
 REF_SEP = "::t="
-FRAME_SHAPE_ARRAY = "frame_shape"
+# root attribute with the record of written time points of an output store
+RECORD_ATTR = "align"
 
 # Axis order of the TIFF layout and of an OME-Zarr frame (the store without t).
 _TIFF_ORDER = ("z", "c", "y", "x")
@@ -109,8 +112,23 @@ def _open_image_array(store, mode="r"):
     return root, root[multiscale["datasets"][0]["path"]], axes
 
 
-def _frame_shapes(root):
-    return root[FRAME_SHAPE_ARRAY] if FRAME_SHAPE_ARRAY in root else None
+def _record(root):
+    # {t: (y, x)} of the time points written so far, or None for a store
+    # without a record (not created by create_output_stores)
+    align = root.attrs.get(RECORD_ATTR)
+    if align is None:
+        return None
+    return {int(t): tuple(yx) for t, yx in align["frames"].items()}
+
+
+def _is_padded(root):
+    return bool(root.attrs.get(RECORD_ATTR, {}).get("padded"))
+
+
+def _save_record(root, frames):
+    align = dict(root.attrs[RECORD_ATTR])
+    align["frames"] = {str(t): [int(y), int(x)] for t, (y, x) in sorted(frames.items())}
+    root.attrs[RECORD_ATTR] = align
 
 
 def n_timepoints(store):
@@ -147,10 +165,20 @@ def _chunk_dir(store, arr):
     return os.path.join(store, *arr.path.split("/"), "c")
 
 
+def _chunk_file_exists(store, arr, t):
+    chunk_dir = _chunk_dir(store, arr)
+    if chunk_dir is None:
+        return True
+    return os.path.exists(os.path.join(chunk_dir, str(t // _t_per_chunk_file(arr))))
+
+
 def written_timepoints(store):
-    """Time indices of a store that have data on disk. With sharding, every time
-    point of an existing shard counts as written."""
-    _, arr, _ = _open_image_array(store)
+    """Time indices of a store that are written: recorded ones for an output
+    store, else those whose chunk/shard file exists."""
+    root, arr, _ = _open_image_array(store)
+    record = _record(root)
+    if record is not None:
+        return sorted(t for t in record if t < arr.shape[0])
     chunk_dir = _chunk_dir(store, arr)
     if chunk_dir is None:
         return list(range(arr.shape[0]))
@@ -166,7 +194,8 @@ def written_timepoints(store):
 
 
 def exists(ref):
-    """Whether an image exists: the file for a TIFF, the time point's chunk for zarr."""
+    """Whether an image exists: the file for a TIFF; for zarr, the time point
+    is recorded (output store) or its chunk/shard file exists (other stores)."""
     ref = _unwrap(ref)
     if not is_zarr_ref(ref):
         return os.path.exists(ref)
@@ -174,15 +203,15 @@ def exists(ref):
     if not os.path.isdir(store):
         return False
     try:
-        _, arr, _ = _open_image_array(store)
+        root, arr, _ = _open_image_array(store)
     except Exception:
         return False
     if not 0 <= t < arr.shape[0]:
         return False
-    chunk_dir = _chunk_dir(store, arr)
-    if chunk_dir is None:
-        return True
-    return os.path.exists(os.path.join(chunk_dir, str(t // _t_per_chunk_file(arr))))
+    record = _record(root)
+    if record is not None:
+        return t in record
+    return _chunk_file_exists(store, arr, t)
 
 
 def signature(ref):
@@ -240,10 +269,11 @@ def read_image(ref, channels_to_keep=None):
         if channels_to_keep and "c" in frame_axes and arr.shape[axes.index("c")] > 1:
             index[axes.index("c")] = list(channels_to_keep)
         frame = np.asarray(arr[tuple(index)])
-        shapes = _frame_shapes(root)
-        if shapes is not None:
-            height, width = shapes[t]
-            frame = frame[..., :height, :width]
+        if _is_padded(root):
+            # crop to the real size; an unrecorded time point keeps the canvas
+            yx = (_record(root) or {}).get(t)
+            if yx:
+                frame = frame[..., : yx[0], : yx[1]]
     except Exception as e:
         raise ValueError(f"Error while reading image {ref} : {e}")
     return _to_tiff_layout(frame, frame_axes)
@@ -409,15 +439,6 @@ def _create_store(
         fill_value=0,
         dimension_names=store_axes,
     )
-    if padded:
-        root.create_array(
-            FRAME_SHAPE_ARRAY,
-            shape=(n_t, 2),
-            chunks=(1, 2),
-            shards=(shard_size, 2) if shard_size else None,
-            dtype="int32",
-            fill_value=0,
-        )
     axis_types = {"t": "time", "c": "channel"}
     ome_axes = []
     for axis in store_axes:
@@ -448,15 +469,13 @@ def _create_store(
             }
         ],
     }
+    root.attrs[RECORD_ATTR] = {"padded": bool(padded), "frames": {}}
 
 
 def _grow_store(store, n_t):
-    root, arr, _ = _open_image_array(store, mode="r+")
+    _, arr, _ = _open_image_array(store, mode="r+")
     if arr.shape[0] < n_t:
         arr.resize((n_t, *arr.shape[1:]))
-        shapes = _frame_shapes(root)
-        if shapes is not None:
-            shapes.resize((n_t, 2))
 
 
 def create_output_stores(
@@ -490,7 +509,13 @@ def create_output_stores(
 
     for store, (n_t, input_ref) in stores.items():
         if os.path.isdir(store):
-            _, arr, existing_axes = _open_image_array(store)
+            root, arr, existing_axes = _open_image_array(store)
+            if _record(root) is None:
+                raise ValueError(
+                    f"Existing store {store} has no '{RECORD_ATTR}' record of "
+                    "written time points (written by an older version). Delete "
+                    "it to recreate it."
+                )
             existing_shard_size = arr.shards[0] if arr.shards else None
             if (
                 tuple(arr.shape[1:]) != ome_shape
@@ -549,7 +574,8 @@ def _conform(image, frame_shape):
 def write_image(ref, image, **tiff_kwargs):
     """Write an image given in TIFF layout. TIFF outputs go through
     `tifffile.imwrite(**tiff_kwargs)`; zarr outputs into their (pre-created)
-    store, cropped or padded to its YX size."""
+    store, cropped or padded to its YX size, and recorded. Only one process
+    may write a store at a time."""
     if not is_zarr_ref(ref):
         imwrite(ref, image, **tiff_kwargs)
         return
@@ -563,10 +589,11 @@ def write_image(ref, image, **tiff_kwargs):
 
 def write_shard(refs, images):
     """Write the images (TIFF layout) of refs that all lie in one shard of
-    one zarr store, in a single write of the whole shard. Time points of the
-    shard missing from refs (e.g. skipped by rerun mode) keep their frames if
-    the shard was written before, else they are written as empty images. Use
-    `group_by_shard` to split a list of refs into such groups."""
+    one zarr store, in a single write of the whole shard, then record them.
+    Time points of the shard missing from refs (skipped by rerun mode, or
+    failed) keep their frame and record if they had one, else stay unwritten
+    (empty, not recorded). Use `group_by_shard` to split a list of refs into
+    such groups. Only one process may write a store at a time."""
     # as in write_image: empty chunks are written too (set before opening)
     with zarr.config.set({"array.write_empty_chunks": True}):
         _write_zarr_shard(refs, images)
@@ -583,36 +610,32 @@ def _write_zarr_shard(refs, images):
     if any(s != store or not start <= t < stop for s, t in parsed):
         raise ValueError(f"refs do not all lie in shard {start}-{stop} of {store}")
 
-    shapes = _frame_shapes(root)
-    if exists(make_ref(store, start)):
+    padded, record = _is_padded(root), _record(root) or {}
+    if _chunk_file_exists(store, arr, start):
         # rewriting a shard: start from its current frames, so that time points
         # missing from refs keep them
         block = np.asarray(arr[start:stop])
-        shape_block = np.asarray(shapes[start:stop]) if shapes is not None else None
     else:
         block = np.zeros((stop - start, *arr.shape[1:]), dtype=arr.dtype)
-        # time points missing from refs: empty full-canvas frames, never 0x0
-        canvas = np.array(arr.shape[-2:], dtype="int32")
-        shape_block = np.tile(canvas, (stop - start, 1))
     for ref, (_, t), image in zip(refs, parsed, images):
-        frame, yx = _to_frame(ref, np.asarray(image), arr, axes, shapes is not None)
+        frame, yx = _to_frame(ref, np.asarray(image), arr, axes, padded)
         block[t - start] = frame
-        if shapes is not None:
-            shape_block[t - start] = yx
+        record[t] = yx
 
+    # data first, then the record: a crash in between leaves the shard unrecorded
     arr[start:stop] = block
-    if shapes is not None:
-        shapes[start:stop] = shape_block
+    _save_record(root, record)
 
 
 def _write_zarr_frame(ref, image):
     store, t = parse_ref(ref)
     root, arr, axes = _open_image_array(store, mode="r+")
-    shapes = _frame_shapes(root)
-    frame, yx = _to_frame(ref, image, arr, axes, shapes is not None)
+    frame, yx = _to_frame(ref, image, arr, axes, _is_padded(root))
     arr[t] = frame
-    if shapes is not None:
-        shapes[t] = yx
+    record = _record(root)
+    if record is not None:
+        record[t] = yx
+        _save_record(root, record)
 
 
 def _to_frame(ref, image, arr, axes, padded):

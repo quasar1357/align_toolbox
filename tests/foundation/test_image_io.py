@@ -188,13 +188,32 @@ def test_image_io_write_shard_writes_one_file_per_shard(tmp_path):
 def test_image_io_write_shard_padded_and_missing_time_points(tmp_path):
     outputs = _sharded_outputs(tmp_path, 3, 3, padded=True, frame_shape=(40, 200))
     small, empty = np.ones((30, 150), dtype=np.uint16), np.zeros((5, 5), np.uint16)
-    # t=1 missing (e.g. no raw image): written as an empty full-canvas frame
+    # t=1 missing (no input, or failed): not handed to the writer
     image_io.write_shard([outputs[0], outputs[2]], [small, empty])
 
     assert np.array_equal(image_io.read_image(outputs[0]), small)
-    assert image_io.read_image(outputs[1]).shape == (40, 200)
-    assert not image_io.read_image(outputs[1]).any()
     assert image_io.read_image(outputs[2]).shape == (5, 5)
+    # an empty image is written, a missing one stays missing
+    assert image_io.exists(outputs[2]) and not image_io.exists(outputs[1])
+    store_dir = str(tmp_path / "out")
+    assert image_io.get_dir_filemap(store_dir)["ImagePath"].to_list() == [
+        outputs[0], None, outputs[2]
+    ]
+    # real sizes live in the store's attributes, not in an extra array
+    store = image_io.parse_ref(outputs[0])[0]
+    shard = os.path.join("s0", "c", "0", "0", "0")
+    assert _files(store) == sorted([shard, os.path.join("s0", "zarr.json"), "zarr.json"])
+
+
+def test_image_io_existing_store_without_record_is_rejected(tmp_path):
+    outputs = _sharded_outputs(tmp_path, 2, 2)
+    store = image_io.parse_ref(outputs[0])[0]
+    del zarr.open_group(store, mode="r+").attrs[image_io.RECORD_ATTR]
+    with pytest.raises(ValueError, match="Delete it"):
+        image_io.create_output_stores(
+            image_io.get_dir_filemap(str(tmp_path / "raw"))["ImagePath"].to_list(),
+            outputs, (128, 128), np.uint16, "yx", shard_size=2,
+        )
 
 
 def test_image_io_write_shard_rejects_refs_of_several_shards(tmp_path):
@@ -225,3 +244,4 @@ def test_image_io_write_shard_keeps_time_points_missing_on_rewrite(tmp_path):
     assert np.array_equal(image_io.read_image(outputs[0]), new)
     assert np.array_equal(image_io.read_image(outputs[1]), old[1])
     assert np.array_equal(image_io.read_image(outputs[2]), new)
+    assert all(image_io.exists(ref) for ref in outputs)
